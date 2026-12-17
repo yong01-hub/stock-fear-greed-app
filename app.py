@@ -147,170 +147,97 @@ def parse_post_date(raw_date, today_kst: date):
     return None
 
 
-def _extract_list_from_json(payload):
+def _extract_posts_and_offset(payload):
+    """네이버 front-api 응답에서 게시글 리스트와 다음 offset 추출"""
+    items = []
+    next_offset = None
+
     if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("posts", "discussions", "items", "list", "data"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                return val
+        items = payload
+    elif isinstance(payload, dict):
         result = payload.get("result")
+        container = result if isinstance(result, dict) else payload
+
         if isinstance(result, list):
-            return result
-        if isinstance(result, dict):
+            items = result
+        else:
             for key in ("posts", "discussions", "items", "list", "data"):
-                val = result.get(key)
+                val = container.get(key)
                 if isinstance(val, list):
-                    return val
-    return []
+                    items = val
+                    break
+
+        for k in ("lastOffset", "nextOffset", "offset"):
+            if container.get(k) not in (None, ""):
+                next_offset = container.get(k)
+                break
+        if next_offset is None:
+            for k in ("lastOffset", "nextOffset"):
+                if payload.get(k) not in (None, ""):
+                    next_offset = payload.get(k)
+                    break
+
+    return items, next_offset
 
 
-def _fetch_pc_board_page(item_code: str, page: int = 1):
-    """국내 종목 PC 웹 종토방(finance.naver.com) HTML 파싱"""
-    url = "https://finance.naver.com/item/board.naver"
-    params = {"code": item_code, "page": page}
-    headers = {
-        **HEADERS,
-        "Referer": f"https://finance.naver.com/item/main.naver?code={item_code}",
-    }
-    try:
-        r = requests.get(url, params=params, headers=headers, timeout=10)
-        if r.status_code != 200:
-            return [], f"PC웹(board.naver) HTTP {r.status_code}"
-        r.encoding = r.apparent_encoding or "utf-8"
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, flags=re.S | re.I)
-        items = []
-        for row in rows:
-            if "board_read.naver" not in row:
-                continue
-            dt_m = re.search(r"(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2})", row)
-            nid_m = re.search(r"nid=(\d+)", row)
-            title_m = re.search(r'<a[^>]+board_read\.naver[^>]+title="([^"]+)"', row)
-            if not title_m:
-                title_m = re.search(r"<a[^>]+board_read\.naver[^>]*>(.*?)</a>", row, flags=re.S | re.I)
-            if dt_m and title_m:
-                items.append(
-                    {
-                        "discussionId": nid_m.group(1) if nid_m else "",
-                        "writtenAt": dt_m.group(1),
-                        "title": clean_html_text(title_m.group(1)),
-                        "contents": "",
-                    }
-                )
-        return items, f"PC웹(board.naver) HTTP 200 · 추출 {len(items)}건"
-    except Exception as e:
-        return [], f"PC웹 오류: {type(e).__name__}: {str(e)[:80]}"
-
-
-def _request_discuss_page(stock: dict, rsno: str = "", page: int = 1, size: int = 50):
-    """네이버 모바일 API 우선 시도 후, 국내 종목은 PC 웹 종토방으로 자동 우회"""
+def _request_discuss_page(stock: dict, offset=None, page_size: int = 30):
+    """네이버 종목토론실 front-api 호출 (국내: domesticStock / 해외: foreignStock)"""
     is_kor = stock["nation"] == "KOR"
+    discussion_type = "domesticStock" if is_kor else "foreignStock"
     item_code = stock["code"] if is_kor else stock["reuters_code"]
     referer = (
         f"https://m.stock.naver.com/domestic/stock/{item_code}/discuss"
         if is_kor
         else f"https://m.stock.naver.com/worldstock/stock/{item_code}/discuss"
     )
-    req_headers = {**HEADERS, "Referer": referer, "Accept": "application/json, text/plain, */*"}
-
-    candidates = []
-    if is_kor:
-        candidates.append(
-            (
-                "mobile_front",
-                "https://m.stock.naver.com/front-api/discussion/list",
-                {
-                    "discussionType": "localStock",
-                    "itemCode": item_code,
-                    "pageSize": size,
-                    "page": page,
-                    **({"rsno": rsno} if rsno else {}),
-                },
-            )
-        )
-        candidates.append(
-            (
-                "mobile_api",
-                f"https://m.stock.naver.com/api/discuss/localStock/{item_code}",
-                {
-                    "pageSize": size,
-                    "size": size,
-                    **({"rsno": rsno} if rsno else {}),
-                },
-            )
-        )
-    else:
-        for dtype in ("overseaStock", "worldStock"):
-            candidates.append(
-                (
-                    f"mobile_front_{dtype}",
-                    "https://m.stock.naver.com/front-api/discussion/list",
-                    {
-                        "discussionType": dtype,
-                        "itemCode": item_code,
-                        "pageSize": size,
-                        "page": page,
-                        **({"rsno": rsno} if rsno else {}),
-                    },
-                )
-            )
-        candidates.append(
-            (
-                "mobile_api_world",
-                f"https://m.stock.naver.com/api/discuss/worldStock/{item_code}",
-                {
-                    "pageSize": size,
-                    "size": size,
-                    **({"rsno": rsno} if rsno else {}),
-                },
-            )
-        )
+    req_headers = {
+        **HEADERS,
+        "Referer": referer,
+        "Accept": "application/json, text/plain, */*",
+    }
+    url = "https://m.stock.naver.com/front-api/discussion/list"
 
     logs = []
-    for name, url, params in candidates:
+    for size_try in (page_size, 20):
+        params = {
+            "discussionType": discussion_type,
+            "itemCode": item_code,
+            "pageSize": size_try,
+        }
+        if offset not in (None, ""):
+            params["offset"] = offset
+
         try:
             r = requests.get(url, params=params, headers=req_headers, timeout=10)
             if r.status_code != 200:
-                logs.append(f"{name}: HTTP {r.status_code}")
+                snippet = r.text.replace("\n", " ")[:180]
+                logs.append(f"front-api({discussion_type}, size={size_try}): HTTP {r.status_code} | {snippet}")
                 continue
+
             payload = r.json()
-            items = _extract_list_from_json(payload)
-            logs.append(f"{name}: HTTP 200 · 추출 {len(items)}건")
+            items, next_offset = _extract_posts_and_offset(payload)
+            logs.append(f"front-api({discussion_type}, size={size_try}): HTTP 200 · 추출 {len(items)}건")
             if items:
-                return items, "mobile", logs
+                return items, next_offset, logs
         except Exception as e:
-            logs.append(f"{name}: 오류({type(e).__name__})")
+            logs.append(f"front-api({discussion_type}, size={size_try}): 오류({type(e).__name__}: {str(e)[:80]})")
 
-    if is_kor:
-        pc_items, pc_log = _fetch_pc_board_page(item_code, page=page)
-        logs.append(pc_log)
-        if pc_items:
-            return pc_items, "pc", logs
-
-    return [], "none", logs
+    return [], None, logs
 
 
-def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages: int = 35):
+def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages: int = 50):
     """특정 날짜의 종토방 게시글 최대 limit건 수집"""
     today_kst = datetime.now(KST).date()
     collected = []
     seen_ids = set()
-    rsno = ""
+    offset = None
     reached_older = False
     debug_logs = []
-    active_source = None
 
     for page in range(1, max_pages + 1):
-        if active_source == "pc":
-            items, pc_log = _fetch_pc_board_page(stock["code"], page=page)
-            source = "pc"
-            logs = [pc_log]
-        else:
-            items, source, logs = _request_discuss_page(stock, rsno=rsno, page=page, size=50)
-            if page == 1:
-                active_source = source
-                debug_logs.extend(logs)
+        items, next_offset, logs = _request_discuss_page(stock, offset=offset, page_size=30)
+        if page == 1:
+            debug_logs.extend(logs)
 
         if not items:
             break
@@ -319,14 +246,14 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
             sample = items[0]
             sample_dt = (
                 sample.get("writtenAt")
-                or sample.get("date")
                 or sample.get("createdAt")
+                or sample.get("date")
                 or sample.get("createdDate")
                 or sample.get("writeDate")
                 or ""
             )
             debug_logs.append(
-                f"첫 글 샘플 -> source={source}, raw_dt={repr(sample_dt)}, parsed={parse_post_date(sample_dt, today_kst)}"
+                f"첫 글 샘플 -> keys={list(sample.keys())[:8]}, raw_dt={repr(sample_dt)}, parsed={parse_post_date(sample_dt, today_kst)}"
             )
 
         last_id = None
@@ -337,8 +264,8 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
 
             raw_dt = (
                 it.get("writtenAt")
-                or it.get("date")
                 or it.get("createdAt")
+                or it.get("date")
                 or it.get("createdDate")
                 or it.get("writeDate")
                 or ""
@@ -354,7 +281,13 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
                 break
 
             title = clean_html_text(it.get("title", ""))
-            body = clean_html_text(it.get("contents") or it.get("content") or it.get("body") or "")
+            body = clean_html_text(
+                it.get("contents")
+                or it.get("contentSwReplacedButImg")
+                or it.get("content")
+                or it.get("body")
+                or ""
+            )
             doc = f"{title} {body}".strip() if body and body != title else title
 
             if len(doc) < 2 or SPAM_PATTERN.search(doc):
@@ -378,10 +311,11 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
 
         if len(collected) >= limit or reached_older:
             break
-        if source == "mobile":
-            if not last_id or last_id == rsno:
-                break
-            rsno = last_id
+
+        candidate_offset = next_offset if next_offset not in (None, "") else last_id
+        if candidate_offset in (None, "") or str(candidate_offset) == str(offset):
+            break
+        offset = candidate_offset
 
     return pd.DataFrame(collected), reached_older, debug_logs
 
