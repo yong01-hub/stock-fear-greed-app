@@ -1,5 +1,6 @@
 import html
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
@@ -148,15 +149,17 @@ def parse_post_date(raw_date, today_kst: date):
 
 
 def _extract_posts_and_offset(payload):
-    """네이버 front-api 응답에서 게시글 리스트와 다음 offset 추출"""
+    """네이버 front-api 응답에서 게시글 리스트와 다음 커서(lastOffset) 추출"""
     items = []
     next_offset = None
+    meta_keys = []
 
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
         result = payload.get("result")
         container = result if isinstance(result, dict) else payload
+        meta_keys = list(container.keys())[:10]
 
         if isinstance(result, list):
             items = result
@@ -167,7 +170,8 @@ def _extract_posts_and_offset(payload):
                     items = val
                     break
 
-        for k in ("lastOffset", "nextOffset", "offset"):
+        # 현재 페이지 offset이 아닌 다음 커서 키만 추출
+        for k in ("lastOffset", "nextOffset", "lastOrderNo", "nextCursor"):
             if container.get(k) not in (None, ""):
                 next_offset = container.get(k)
                 break
@@ -177,10 +181,15 @@ def _extract_posts_and_offset(payload):
                     next_offset = payload.get(k)
                     break
 
-    return items, next_offset
+    return items, next_offset, meta_keys
 
 
-def _request_discuss_page(stock: dict, offset=None, page_size: int = 30):
+def _request_discuss_page(
+    session: requests.Session,
+    stock: dict,
+    offset=None,
+    size_candidates=(100, 50, 30, 20),
+):
     """네이버 종목토론실 front-api 호출 (국내: domesticStock / 해외: foreignStock)"""
     is_kor = stock["nation"] == "KOR"
     discussion_type = "domesticStock" if is_kor else "foreignStock"
@@ -198,7 +207,7 @@ def _request_discuss_page(stock: dict, offset=None, page_size: int = 30):
     url = "https://m.stock.naver.com/front-api/discussion/list"
 
     logs = []
-    for size_try in (page_size, 20):
+    for size_try in size_candidates:
         params = {
             "discussionType": discussion_type,
             "itemCode": item_code,
@@ -208,59 +217,91 @@ def _request_discuss_page(stock: dict, offset=None, page_size: int = 30):
             params["offset"] = offset
 
         try:
-            r = requests.get(url, params=params, headers=req_headers, timeout=10)
+            r = session.get(url, params=params, headers=req_headers, timeout=10)
             if r.status_code != 200:
-                snippet = r.text.replace("\n", " ")[:180]
-                logs.append(f"front-api({discussion_type}, size={size_try}): HTTP {r.status_code} | {snippet}")
+                snippet = r.text.replace("\n", " ")[:150]
+                logs.append(f"size={size_try}, offset={offset}: HTTP {r.status_code} | {snippet}")
                 continue
 
             payload = r.json()
-            items, next_offset = _extract_posts_and_offset(payload)
-            logs.append(f"front-api({discussion_type}, size={size_try}): HTTP 200 · 추출 {len(items)}건")
+            items, next_offset, meta_keys = _extract_posts_and_offset(payload)
+            logs.append(
+                f"size={size_try}, offset={offset}: HTTP 200 · {len(items)}건 | keys={meta_keys} | next_offset={next_offset}"
+            )
             if items:
-                return items, next_offset, logs
+                return items, next_offset, size_try, logs
         except Exception as e:
-            logs.append(f"front-api({discussion_type}, size={size_try}): 오류({type(e).__name__}: {str(e)[:80]})")
+            logs.append(f"size={size_try}, offset={offset}: 오류({type(e).__name__}: {str(e)[:80]})")
 
-    return [], None, logs
+    return [], None, None, logs
 
 
-def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages: int = 50):
+def fetch_naver_posts(
+    stock: dict,
+    target_date: date,
+    limit: int = 50,
+    max_pages: int = 150,
+    status_slot=None,
+):
     """특정 날짜의 종토방 게시글 최대 limit건 수집"""
     today_kst = datetime.now(KST).date()
     collected = []
     seen_ids = set()
     offset = None
+    prev_first_id = None
     reached_older = False
     debug_logs = []
+    active_size = None
+    oldest_seen_date = None
+    pages_scanned = 0
+
+    session = requests.Session()
 
     for page in range(1, max_pages + 1):
-        items, next_offset, logs = _request_discuss_page(stock, offset=offset, page_size=30)
-        if page == 1:
-            debug_logs.extend(logs)
+        size_candidates = (active_size,) if active_size else (100, 50, 30, 20)
+        items, next_offset, used_size, logs = _request_discuss_page(
+            session, stock, offset=offset, size_candidates=size_candidates
+        )
+        if page <= 2:
+            debug_logs.append(f"[Page {page}] " + " / ".join(logs))
 
         if not items:
             break
 
-        if page == 1:
+        pages_scanned = page
+        if used_size:
+            active_size = used_size
+
+        first_id = str(items[0].get("id") or items[0].get("discussionId") or "")
+        if prev_first_id and first_id == prev_first_id:
+            debug_logs.append(f"[Page {page}] 첫 글 ID 중복으로 탐색 종료 (offset={offset})")
+            break
+        prev_first_id = first_id
+
+        if page <= 2:
             sample = items[0]
             sample_dt = (
                 sample.get("writtenAt")
                 or sample.get("createdAt")
                 or sample.get("date")
-                or sample.get("createdDate")
-                or sample.get("writeDate")
                 or ""
             )
             debug_logs.append(
-                f"첫 글 샘플 -> keys={list(sample.keys())[:8]}, raw_dt={repr(sample_dt)}, parsed={parse_post_date(sample_dt, today_kst)}"
+                f"[Page {page} 첫 글] id={first_id}, orderNo={sample.get('orderNo')}, "
+                f"raw_dt={repr(sample_dt)}, parsed={parse_post_date(sample_dt, today_kst)}"
             )
 
+        page_new_dates = []
+        last_order_no = None
         last_id = None
+
         for it in items:
-            post_id = str(it.get("discussionId") or it.get("id") or it.get("nid") or "")
+            post_id = str(it.get("id") or it.get("discussionId") or it.get("nid") or "")
+            order_no = it.get("orderNo")
             if post_id:
                 last_id = post_id
+            if order_no not in (None, ""):
+                last_order_no = order_no
 
             raw_dt = (
                 it.get("writtenAt")
@@ -274,11 +315,17 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
             if post_dt is None:
                 continue
 
-            if post_dt > target_date:
+            if oldest_seen_date is None or post_dt < oldest_seen_date:
+                oldest_seen_date = post_dt
+
+            dedup_key = post_id if post_id else f"{raw_dt}_{str(it.get('title', ''))[:25]}"
+            if dedup_key in seen_ids:
                 continue
-            if post_dt < target_date:
-                reached_older = True
-                break
+            seen_ids.add(dedup_key)
+            page_new_dates.append(post_dt)
+
+            if post_dt != target_date:
+                continue
 
             title = clean_html_text(it.get("title", ""))
             body = clean_html_text(
@@ -293,11 +340,6 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
             if len(doc) < 2 or SPAM_PATTERN.search(doc):
                 continue
 
-            dedup_key = post_id if post_id else f"{raw_dt}_{title[:25]}"
-            if dedup_key in seen_ids:
-                continue
-            seen_ids.add(dedup_key)
-
             collected.append(
                 {
                     "id": post_id,
@@ -309,14 +351,33 @@ def fetch_naver_posts(stock: dict, target_date: date, limit: int = 50, max_pages
             if len(collected) >= limit:
                 break
 
-        if len(collected) >= limit or reached_older:
+        if status_slot is not None and (page == 1 or page % 3 == 0):
+            status_slot.caption(
+                f"탐색 중... {page}/{max_pages}페이지 · 현재 도달 날짜: {oldest_seen_date} · 목표 날짜 수집: {len(collected)}건"
+            )
+
+        if len(collected) >= limit:
             break
 
-        candidate_offset = next_offset if next_offset not in (None, "") else last_id
+        # 이 페이지의 새 게시글 중 가장 최신 날짜조차 목표 날짜보다 과거면 탐색 종료
+        if not page_new_dates or max(page_new_dates) < target_date:
+            reached_older = True
+            break
+
+        candidate_offset = (
+            next_offset
+            if next_offset not in (None, "")
+            else (last_order_no if last_order_no not in (None, "") else last_id)
+        )
         if candidate_offset in (None, "") or str(candidate_offset) == str(offset):
+            debug_logs.append(f"[Page {page}] 다음 offset 없음/중복으로 종료 (candidate={candidate_offset})")
             break
         offset = candidate_offset
+        time.sleep(0.05)
 
+    debug_logs.append(
+        f"[탐색 요약] 총 {pages_scanned}페이지 탐색 | 도달 최저 날짜: {oldest_seen_date} | 목표({target_date}) 수집: {len(collected)}건"
+    )
     return pd.DataFrame(collected), reached_older, debug_logs
 
 
@@ -456,15 +517,17 @@ if run_btn:
 
     tokenizer, model = load_model()
 
+    status_slot = st.empty()
     with st.spinner(f"[{selected_stock['name']}] {target_date} 종토방 글을 수집하는 중..."):
         df_posts, reached_older, debug_logs = fetch_naver_posts(
-            selected_stock, target_date, limit=post_limit
+            selected_stock, target_date, limit=post_limit, status_slot=status_slot
         )
+    status_slot.empty()
 
     if df_posts.empty:
         st.warning(
             f"**{selected_stock['name']}**의 **{target_date}** 게시글을 찾지 못했습니다. "
-            "(새벽 시간대라 당일 글이 아직 없거나, 휴장일·최대 탐색 페이지 제한에 걸렸을 수 있습니다.)"
+            "(아래 진단 로그에서 도달한 최저 날짜를 확인해 주세요.)"
         )
         with st.expander("수집 진단 로그 (문제 해결용)", expanded=True):
             st.code("\n".join(debug_logs) if debug_logs else "로그 없음")
